@@ -33,6 +33,20 @@ yadm bootstrap
 This initializes all tracked submodules, installs Oh My Zsh if missing,
 and installs gdb-dashboard on Linux.
 
+### Restore encrypted files
+
+For a full installation, run `yadm alt` before using the encryption commands.
+It links the manifest and archive for the current OS. Linux restores
+`~/.local/bin/launch_mira` and macOS restores `~/.hammerspoon/local.lua`.
+
+Check `yadm decrypt -l` before running `yadm decrypt`, which can overwrite
+local files. Back up any existing copy first. On macOS, reload Hammerspoon
+after restoring the file.
+
+To save changes, check that the file listed in `~/.config/yadm/encrypt`
+exists, run `yadm encrypt`, and commit the changed `archive##os.*` file.
+The other platform's archive stays unchanged.
+
 ## zsh and tmux Only
 
 Use the `Agent` profile for terminal configuration with a simple prompt,

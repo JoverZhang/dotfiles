@@ -137,10 +137,10 @@ local function toggle(pad)
     end)
 end
 
-local hotkeyNames = {}
+local namedActions = {}
 local function bindNamed(mods, key, name, action)
     local binding = hs.hotkey.bind(mods, key, action)
-    if binding then hotkeyNames[binding.idx] = name end
+    if binding then namedActions[binding.idx] = {name=name, run=action} end
 end
 bindNamed({"cmd", "ctrl"}, "2", "Toggle Kitty", function() toggle(kitty) end)
 bindNamed({"ctrl", "alt", "cmd"}, "R", "Reload Hammerspoon", hs.reload)
@@ -173,6 +173,11 @@ local arrows = { [keys.h]=keys.left, [keys.j]=keys.down, [keys.k]=keys.up, [keys
 local hyperFlags = {cmd=true, ctrl=true, alt=true, shift=true}
 local held, used = false, false
 local activeKeys, pressedPadKeys = {}, {}
+local menu, toggleMenu, menuInput
+local menuKeys = {}
+local function hyperDown(event)
+    return held or event:getFlags():containExactly({"cmd","ctrl","alt","shift"})
+end
 local types = hs.eventtap.event.types
 local repeatProperty = hs.eventtap.event.properties.keyboardEventAutorepeat
 
@@ -195,6 +200,29 @@ shortcutTap = hs.eventtap.new({types.keyDown, types.keyUp, types.flagsChanged}, 
         end
         return true
     end
+
+    -- Consume both halves even when M or Hyper is released first.
+    if not down and menuKeys[key] then menuKeys[key] = nil; return true end
+    if down and key == keys.m and (hyperDown(event) or (repeating and menuKeys[key] == keys.m)) then
+        if held then used = true end
+        if not repeating then
+            menuKeys[key] = keys.m
+            hs.timer.doAfter(0, toggleMenu)
+        end
+        return true
+    end
+    if down and menu then
+        -- Resolve Hyper arrows before search. Keep the mapping until key-up.
+        local input = repeating and menuKeys[key] or key
+        if not repeating and arrows[key] and hyperDown(event) then input = arrows[key] end
+        if input ~= key then event:setFlags({}) end
+        if menuInput(event, input, repeating) then
+            if held then used = true end
+            menuKeys[key] = input
+            return true
+        end
+    end
+    if down and repeating and menuKeys[key] then return true end
 
     -- Remember the translation through repeats and key-up, even if F18 is released first.
     if down and not repeating then
@@ -243,172 +271,642 @@ else
     hs.alert.show("Cannot enable the MacBook Hyper key")
 end
 
--- AeroSpace shortcut reference. Show commands from the active configuration.
-local keyNames = {
-    alt="⌥", shift="⇧", ctrl="⌃", cmd="⌘", semicolon=";", slash="/", comma=",",
-    minus="−", equal="=", tab="Tab", backspace="⌫ Backspace", esc="Esc", space="Space",
-    left="←", down="↓", up="↑", right="→", period=".", backslash="\\", enter="Return",
-}
+-- Hyper + M. Read AeroSpace's live bindings and dispatch them by key, not by label.
+do
+local symbols = {alt="⌥",shift="⇧",ctrl="⌃",cmd="⌘",semicolon=";",slash="/",comma=",",
+    minus="−",equal="=",tab="Tab",backspace="⌫",esc="Esc",space="Space",
+    left="←",down="↓",up="↑",right="→",period=".",backslash="\\",enter="Return"}
 local function keyText(key)
-    if key == "shift-slash" then return "?  (⇧ /)" end
     local parts = {}
-    for k in key:gmatch("[^-]+") do parts[#parts+1] = keyNames[k] or k:upper() end
-    return table.concat(parts, " ")
+    for k in key:gmatch("[^-]+") do parts[#parts+1] = symbols[k] or k:upper() end
+    return table.concat(parts)
+end
+local function runAero(cmd)
+    if not aero(cmd) then hs.alert.show("AeroSpace could not complete the command") end
+end
+local function windowIDs(source)
+    if not source or not source:match("^%d+$") then return end
+    local data = aero("list-windows --workspace "..source.." --format '%{window-id}'")
+    if not data then return end
+    local ids = {}
+    for id in data:gmatch("%d+") do ids[#ids+1] = id end
+    return ids
 end
 
-local directions = {left=1, down=2, up=3, right=4}
+local function merge(source, target, ids)
+    local now = windowIDs(source)
+    if aero("list-workspaces --focused") ~= source or not now or table.concat(now,",") ~= table.concat(ids,",") then
+        hs.alert.show("Workspace changed. Open the menu and try again.")
+        return
+    end
+    local steps = {}
+    for _,id in ipairs(ids) do
+        steps[#steps+1] = "move-node-to-workspace --window-id "..id.." "..target
+    end
+    if not aero("eval '"..table.concat(steps," && ").."'") then
+        hs.alert.show("Merge stopped. Some windows may already have moved.")
+        return
+    end
+    runAero("workspace "..target)
+end
 
--- Group only bindings with the same modifiers and action. Order keys by target.
-local function aeroRows(bindings, cursor)
-    local rows, groups, shortcuts = {}, {}, {}
-    for key, raw in pairs(bindings) do
-        local cmd = raw:gsub("; mode main$", "")
-        local op, arg = cmd:match("^(%S+) (%S+)$")
-        local prefix, base = key:match("^(.-)([^-]+)$")
-        local dir = (op=="focus" or op=="move" or op=="join-with") and directions[arg]
-        local number = (op=="workspace" or op=="move-node-to-workspace") and arg==base and arg:match("^%d$")
-        if dir or number then
-            local id = prefix .. op
-            groups[id] = groups[id] or {prefix=prefix, op=op, items={}}
-            table.insert(groups[id].items, {order=dir or tonumber(number), key=keyText(base), arrow=keyNames[arg]})
-        else
-            local label = cmd
-            if cmd:find("hammerspoon://aero-help", 1, true) then
-                label, shortcuts.help = "Show shortcuts", keyText(key)
-            elseif cmd=="mode service" then
-                shortcuts.enter = keyText(key)
+-- Add a script here. Set target=true to open the numeric workspace picker.
+local menuScripts = {
+    {name="Merge workspace", icon="merge", target=true, merge=true, run=merge},
+    {name="Move window and follow", icon="send", target=true, run=function(_,target)
+        runAero("move-node-to-workspace --focus-follows-window "..target)
+    end},
+    {name="Balance window sizes", icon="balance", run=function() runAero("balance-sizes") end},
+    {name="Toggle full screen", icon="full", run=function() runAero("fullscreen") end},
+}
+
+local tabs = {"All","Windows","Workspaces","Scripts","Hammerspoon"}
+local names = {
+    ["layout floating tiling"]={"Toggle floating","float",1},
+    ["layout tiles horizontal vertical"]={"Toggle tile direction","tile",7},
+    ["layout accordion horizontal vertical"]={"Toggle accordion direction","stack",8},
+    ["resize smart -50"]={"Shrink window","minus",12},
+    ["resize smart +50"]={"Expand window","plus",11},
+    ["workspace-back-and-forth"]={"Previous workspace","back",13},
+    ["move-workspace-to-monitor --wrap-around next"]={"Move workspace to next display","screen",14},
+    ["flatten-workspace-tree"]={"Flatten workspace layout","tile",16},
+    ["close-all-windows-but-current"]={"Close all other windows","close",99},
+    ["reload-config"]={"Reload AeroSpace","reload",18},
+    ["mode service"]={"Enter service mode","grid",19},
+}
+local groupNames = {
+    focus={"Focus window","focus",2}, move={"Move window","send",3},
+    workspace={"Switch workspace","grid",4}, ["move-node-to-workspace"]={"Send window to workspace","send",5},
+    ["join-with"]={"Join windows","merge",15},
+}
+local dirs = {left=1,down=2,up=3,right=4}
+local function commands(modes)
+    local rows, groups, targets, prefix = {}, {}, {}, ""
+    for key,cmd in pairs(modes.main.binding) do
+        if cmd == "mode service" then prefix = keyText(key).."  " end
+    end
+    local function add(r, meta)
+        r.name,r.icon,r.rank = meta[1],meta[2],meta[3]
+        rows[#rows+1]=r
+    end
+    for _,mode in ipairs({"main","service"}) do
+        for key,raw in pairs(modes[mode].binding) do
+            local cmd = raw:gsub("; mode main$","")
+            local op,arg = cmd:match("^(%S+) (%S+)$")
+            local number = (op=="workspace" or op=="move-node-to-workspace") and arg:match("^%d+$")
+            local order = tonumber(number) or (groupNames[op] and dirs[arg])
+            local pre = mode=="service" and prefix or ""
+            local cat = (cmd:find("workspace",1,true) and 3 or 2)
+            local r = {key=pre..keyText(key), cat=cat, raw=raw, danger=cmd:find("close",1,true)==1,
+                run=function() runAero("trigger-binding --mode "..mode.." -- "..key) end}
+            if order then
+                local mods,base = key:match("^(.-)([^-]+)$")
+                local gid = mode..op..mods
+                if not groups[gid] then
+                    groups[gid] = {cat=cat,children={},key=pre..keyText(mods),raw=op}
+                    add(groups[gid], groupNames[op])
+                end
+                local g = groups[gid]
+                r.name = number and "Workspace "..arg or arg:sub(1,1):upper()..arg:sub(2)
+                r.icon,r.rank,r.short = g.icon,order,keyText(base)
+                g.children[#g.children+1]=r
+                if op=="workspace" and number then targets[number]=true end
+            else
+                add(r,names[cmd] or {cmd,"command",30})
             end
-            table.insert(rows, {keyText(key), label, cmd=="close-all-windows-but-current", cmd})
         end
     end
-    for _, g in pairs(groups) do
-        local items, names, signs = g.items, {}, {}
-        table.sort(items, function(a,b) return a.order < b.order end)
-        for i, item in ipairs(items) do names[i], signs[i] = item.key, item.arrow end
-        local key = table.concat(names, " ")
-        if #signs==0 and #items>2 and items[#items].order-items[1].order==#items-1 then
-            key = names[1] .. "–" .. names[#items]
+    local function sort(a,b) return a.rank==b.rank and a.name<b.name or a.rank<b.rank end
+    for _,g in pairs(groups) do
+        table.sort(g.children,sort)
+        local parts={}
+        for i,r in ipairs(g.children) do parts[i]=r.short end
+        local combo = table.concat(parts," ")
+        if combo=="1 2 3 4 5 6 7 8 9 0" then combo="1–9  0"
+        elseif combo=="1 2 3 4 5 6 7 8 9" then combo="1–9" end
+        g.key=g.key..combo
+    end
+    for i,script in ipairs(menuScripts) do
+        local r={cat=4,script=true,run=script.run}
+        if script.target then
+            r.children={}
+            for target in pairs(targets) do
+                if target~=menu.workspace then
+                    local source=menu.workspace
+                    table.insert(r.children,{name="Workspace "..target, rank=tonumber(target),icon="grid",
+                        target=target,merge=script.merge,run=function(ids) script.run(source,target,ids) end})
+                end
+            end
+            table.sort(r.children,sort)
         end
-        local action = cursor and "Move cursor" or g.op
-        table.insert(rows, {keyText(g.prefix) .. " " .. key, action .. "  " .. table.concat(signs," "), false, g.op})
+        add(r,{script.name,script.icon or "command",i==1 and 6 or 19+i})
     end
-    table.sort(rows, function(a,b)
-        if (a[3] or false) ~= (b[3] or false) then return b[3] end
-        if a[4] == b[4] then return a[1] < b[1] end
-        return a[4] < b[4]
-    end)
-    return rows, shortcuts
-end
-
-local function hammerRows()
-    local rows = {}
-    for _, hk in ipairs(hs.hotkey.getHotkeys()) do
-        table.insert(rows, {hk.idx, hotkeyNames[hk.idx] or (hk.msg~=hk.idx and hk.msg or "Custom shortcut")})
+    for key,action in pairs(namedActions) do
+        add({key=key,cat=5,run=action.run},{action.name,action.name:find("Kitty") and "terminal" or "reload",25})
     end
-    local arrowBindings = {}
-    for code, target in pairs(arrows) do arrowBindings[keys[code]] = "move " .. keys[target] end
-    for _, row in ipairs(aeroRows(arrowBindings, true)) do
-        table.insert(rows, {"Hyper" .. row[1], row[2]})
+    local cursor={cat=5,children={},key="Hyper  "}
+    for code,target in pairs(arrows) do
+        local dir=keys[target]
+        local short=keys[code]:upper()
+        table.insert(cursor.children,{name="Cursor "..dir,icon="focus",rank=dirs[dir],key="Hyper "..short,short=short,
+            run=function() hs.eventtap.keyStroke({},dir,0) end})
     end
+    table.sort(cursor.children,sort)
+    for _,r in ipairs(cursor.children) do cursor.key=cursor.key..r.short.." " end
+    add(cursor,{"Move cursor","focus",26})
+    table.sort(rows,sort)
     return rows
 end
 
-local page = 1
-local function makeShortcutPanel()
-    local modes = hs.json.decode(aero("config --get mode --json") or "{}")
-    if not (modes and modes.service and modes.main) then
-        hs.alert.show("Could not read AeroSpace shortcuts")
-        return
+-- The canvas never takes keyboard focus from the window being managed.
+local rowH, top, foot = 45, 148, 48
+local white, muted, blue, mint, red = "#F2F4FA","#A9B1C3","#9EBEFF","#67DDC2","#FF929E"
+local function draw()
+    local m=menu
+    local w=m.frame.w
+    local start = m.confirm and 131 or top
+    local h = start+math.max(2,math.min(m.limit,#m.rows))*rowH+foot+6
+    if h~=m.frame.h then
+        m.frame.h=h
+        m.canvas:frame(m.frame)
     end
-    local service, s = aeroRows(modes.service.binding)
-    local main, m = aeroRows(modes.main.binding)
-    local left = {{"SERVICE    ·    Active now"}}
-    for _, row in ipairs(service) do table.insert(left, row) end
-    table.insert(left, {"HAMMERSPOON    ·    Global"})
-    for _, row in ipairs(hammerRows()) do table.insert(left, row) end
-    table.insert(main, 1, {"MAIN    ·    After leaving Service mode"})
-    local index = tonumber(aero("list-workspaces --focused --format '%{monitor-appkit-nsscreen-screens-id}'"))
-    local screen = hs.screen.allScreens()[index] or hs.screen.mainScreen()
-    local f = screen:frame()
-    local count = math.max(#left, #main)
-    local limit = math.max(1, math.floor((f.h-146)/36))
-    local pages = math.ceil(count/limit)
-    page = (page-1)%pages + 1
-    local w, h = math.min(f.w-32, 1024), 116+math.min(limit,count)*36
-    local c = hs.canvas.new({x=f.x+(f.w-w)/2, y=f.y+(f.h-h)/2, w=w, h=h})
-    local white, blue, muted, red = "#EFF3FD", "#95C4FF", "#B0BDD4", "#FF9C9F"
-    local function box(x,y,width,height,color,r)
-        c:appendElements({type="rectangle", action="fill", fillColor={hex=color},
-            frame={x=x,y=y,w=width,h=height}, roundedRectRadii={xRadius=r,yRadius=r}})
+    local el={}
+    m.hits={}
+    local function hit(x,y,b,a,t) t.x,t.y,t.w,t.h=x,y,b,a; m.hits[#m.hits+1]=t end
+    local function box(x,y,b,a,c,r)
+        el[#el+1]={type="rectangle",action="fill",frame={x=x,y=y,w=b,h=a},fillColor={hex=c},
+            roundedRectRadii={xRadius=r or 0,yRadius=r or 0}}
     end
-    local function text(x,y,width,value,size,color,align)
-        c:appendElements({type="text", text=value, textSize=size, textColor={hex=color},
-            textAlignment=align or "left", frame={x=x,y=y,w=width,h=size+10}})
+    local function text(x,y,b,s,size,c,bold,align)
+        el[#el+1]={type="text",text=s,textSize=size,textColor={hex=c},textAlignment=align or "left",
+            textFont=bold and "Helvetica Neue Medium" or "Helvetica Neue",textLineBreak="truncateTail",
+            frame={x=x,y=y,w=b,h=size+7}}
     end
-    local width = (w-72)/2
-    local function column(x, rows)
-        for i=1,limit do
-            local row = rows[(page-1)*limit+i]
-            if not row then break end
-            local y = 64+(i-1)*36
-            if not row[2] then
-                text(x,y+4,width,row[1],15,blue)
-            else
-                box(x,y,148,29,row[3] and "#492D3B" or "#273751",6)
-                text(x,y+3,148,row[1],utf8.len(row[1])>14 and 13 or 16,row[3] and red or blue,"center")
-                text(x+160,y+3,width-160,row[2],utf8.len(row[2])>33 and 13 or 16,row[3] and red or white)
+    local function line(x,y,c,...)
+        local q,points={...},{}
+        for i=1,#q,2 do points[#points+1]={x=x+q[i],y=y+q[i+1]} end
+        el[#el+1]={type="segments",coordinates=points,action="stroke",strokeWidth=1.6,
+            strokeColor={hex=c},strokeCapStyle="round",strokeJoinStyle="round"}
+    end
+    local function icon(x,y,kind,c)
+        local function path(...) line(x,y,c,...) end
+        local function frame(a,b,u,v) path(a,b,u,b,u,v,a,v,a,b) end
+        if kind=="grid" then
+            for i=1,10,9 do for j=1,10,9 do frame(i,j,i+6,j+6) end end
+        elseif kind=="float" then
+            path(5,13,1,13,1,2,13,2,13,5);frame(6,6,17,16)
+        elseif kind=="merge" then
+            path(1,3,5,3,10,9,16,9);path(1,15,5,15,10,9);path(13,5,17,9,13,13)
+        elseif kind=="send" then
+            path(1,4,1,15,9,15);path(5,11,15,1);path(7,1,15,1,15,9)
+        elseif kind=="focus" then
+            path(1,6,1,2,5,2);path(13,2,17,2,17,6);path(1,12,1,16,5,16);path(13,16,17,16,17,12)
+            box(x+6,y+6,6,6,c,3)
+        elseif kind=="tile" or kind=="balance" then
+            frame(1,2,17,16);path(9,2,9,16);if kind=="tile" then path(9,9,17,9) end
+        elseif kind=="stack" then
+            frame(1,2,11,16);path(14,3,14,15);path(17,4,17,14)
+        elseif kind=="screen" or kind=="terminal" then
+            frame(1,2,17,14)
+            if kind=="screen" then path(6,17,12,17) else path(4,5,7,8,4,11);path(9,11,13,11) end
+        elseif kind=="close" then path(3,3,15,15);path(3,15,15,3)
+        elseif kind=="plus" or kind=="minus" then path(2,9,16,9);if kind=="plus" then path(9,2,9,16) end
+        elseif kind=="back" then path(7,2,1,8,7,14);path(1,8,16,8,16,15)
+        elseif kind=="full" then path(1,7,1,1,7,1);path(11,17,17,17,17,11);path(1,1,7,7);path(11,11,17,17)
+        elseif kind=="reload" then path(3,7,6,3,12,3,16,7,16,12,12,16,6,16,2,12);path(2,2,2,8,8,8)
+        else path(2,3,8,9,2,15);path(10,15,16,15) end
+    end
+    local function cap(right,y,s,selected)
+        local b=math.ceil(utf8.len(s)*8.1)+16
+        box(right-b,y,b,23,selected and "#435987" or "#2B303D",6)
+        text(right-b,y+2,b,s,13,selected and white or "#C4CCDD",false,"center")
+        return b
+    end
+    box(0,0,w,h,"#4C5467",20)
+    box(1,1,w-2,h-2,"#171B25",19)
+    box(20,17,30,30,"#6295FB",9)
+    box(27,25,6,14,white,1.5);box(35,25,8,6,white,1.5);box(35,33,8,6,white,1.5)
+    text(61,20,w-294,m.title or "AeroSpace",19,white,true)
+    text(w-238,24,150,"Workspace  "..m.workspace,13,muted,false,"right")
+    cap(w-21,20,"Esc",false);hit(w-75,10,66,43,{back=true})
+    if m.confirm then
+        text(23,66,w-46,m.confirm,16,m.warning and red or white,true)
+        text(23,94,w-46,m.notice,14,muted,false)
+    else
+        box(17,58,w-34,41,"#353F55",10)
+        box(18,59,w-36,39,"#10141E",9)
+        el[#el+1]={type="oval",action="stroke",strokeColor={hex=blue},strokeWidth=1.7,
+            frame={x=33,y=70,w=13,h=13}}
+        line(44,81,blue,0,0,5,5)
+        local hint=m.title and "Filter options" or "Search commands or shortcuts"
+        text(61,68,w-164,m.query=="" and hint or m.query.."│",15,m.query=="" and muted or white)
+        text(w-114,70,79,#m.rows..(#m.rows==1 and " result" or " results"),12,muted,false,"right")
+        if m.title then
+            line(24,115,blue,7,0,0,7,7,14);text(42,113,84,"Back",14,blue,true);hit(10,102,100,39,{back=true})
+        else
+            local x=22
+            for i,label in ipairs(tabs) do
+                local width=({39,84,111,68,120})[i]
+                text(x,112,width,label,14,m.tab==i and blue or muted,true)
+                if m.tab==i then box(x,136,width-20,2,blue,1) end
+                hit(x-5,104,width,37,{tab=i});x=x+width
             end
         end
     end
-    box(0,0,w,h,"#151D2E",18)
-    text(25,17,360,"AeroSpace   /   Shortcuts",23,white)
-    local hint = (m.enter or "Service") .. "    →    " .. (s.help or "")
-    if pages>1 then hint = page .. " / " .. pages .. "    ·    Press help again for next page      " .. hint end
-    text(350,23,w-375,hint,15,blue,"right")
-    box(16,58,width+20,math.min(limit,#left)*36+6,"#1C293F",12)
-    column(26,left)
-    column(w/2+12,main)
-    text(26,h-36,w-52,"⌥ Option       ⇧ Shift       ⌘ Command       ⌃ Control (Caps Lock key)       Hyper (left Control key)",14,muted)
-    return c
+    if #m.rows==0 then text(20,start+28,w-40,"No matching commands",16,muted,false,"center") end
+    for j=1,m.limit do
+        local i=m.first+j-1
+        local r=m.rows[i]
+        if not r then break end
+        local y=start+(j-1)*rowH
+        local selected=i==m.index
+        local accent=r.danger and red or r.script and mint or blue
+        if selected then
+            box(12,y,w-24,rowH-2,r.danger and "#4C2B38" or "#293F68",10)
+            box(12,y+11,3,rowH-24,accent,1.5)
+        end
+        icon(28,y+13,r.icon,accent)
+        local right=w-27
+        if r.children then line(right-8,y+16,muted,0,0,6,6,0,12);right=right-24 end
+        if r.key then right=right-cap(right,y+11,r.key,selected)-10 end
+        if r.script then
+            text(right-65,y+14,65,"SCRIPT",11,mint,true,"right")
+            right=right-73
+        end
+        text(60,y+11,right-63,r.name,16,r.danger and red or white,selected)
+        hit(12,y,w-24,rowH,{row=i})
+    end
+    if #m.rows>m.limit then
+        local track=m.limit*rowH-6
+        box(w-8,top+2+math.floor(track*(m.first-1)/#m.rows),3,math.floor(track*m.limit/#m.rows),"#616C82",1.5)
+    end
+    box(1,h-foot,w-2,1,"#313847")
+    text(21,h-32,w-160,"↑ ↓   Navigate       ↵   Select       Tab   "..(m.title and "Next" or "Category").."       Esc   "..(m.title and "Back" or "Close"),13,muted)
+    text(w-125,h-32,102,"Hyper  M",13,blue,true,"right")
+    m.canvas:replaceElements(el)
 end
 
--- Subscribe only while the panel is open. The first event gives the current mode.
-local panel, modeWatch
-local function dismissHelp()
-    if panel then panel:delete(); panel = nil end
-    local task = modeWatch
-    modeWatch = nil
-    if task and task:isRunning() then task:terminate() end
+local function dismiss()
+    local m=menu
+    menu=nil
+    if m then
+        if m.tap then m.tap:stop() end
+        if m.canvas then m.canvas:delete() end
+    end
 end
-
-local function showHelp()
-    if panel then panel:delete(); panel = nil end
-    panel = makeShortcutPanel()
-    if panel then panel:show() else dismissHelp() end
+local function selectRow(i)
+    local m=menu
+    if #m.rows==0 then return end
+    m.index=(i-1)%#m.rows+1
+    m.first=math.max(m.index-m.limit+1,math.min(m.first,m.index))
+    draw()
 end
-
-hs.urlevent.bind("aero-help", function()
-    if modeWatch then
-        page = page + 1
-        showHelp()
+local function filter()
+    local m=menu
+    m.rows,m.index,m.first={},1,1
+    for _,r in ipairs(m.source) do
+        local haystack=table.concat({r.name,r.key or "",r.raw or "",tabs[r.cat] or ""}," "):lower()
+        if (m.title or m.tab==1 or m.tab==r.cat) and haystack:find(m.query:lower(),1,true) then
+            m.rows[#m.rows+1]=r
+        end
+    end
+    draw()
+end
+local function back()
+    if not menu.title then dismiss();return end
+    local m=menu
+    m.source,m.title,m.confirm,m.query=m.all,nil,nil,m.oldQuery or ""
+    filter()
+    selectRow(m.oldIndex or 1)
+end
+local function choose(r)
+    local m=menu
+    if not m or not r then return end
+    if r.back then back();return end
+    if r.children then
+        m.oldQuery,m.oldIndex=m.query,m.index
+        m.title,m.source,m.query=r.name,r.children,""
+        filter()
         return
     end
-    page = 1
-    local buffer, task = ""
-    task = hs.task.new(aerospace, function()
-        if task == modeWatch then dismissHelp() end
-    end, function(_, chunk)
-        if task ~= modeWatch then return false end
-        buffer = buffer .. (chunk or "")
-        while buffer:find("\n") do
-            local line
-            line, buffer = buffer:match("^([^\n]*)\n(.*)$")
-            local event = hs.json.decode(line)
-            if not event or event.mode ~= "service" then dismissHelp(); return false end
-            if not panel then showHelp() end
+    if r.merge or (r.danger and not m.confirm) then
+        local ids=windowIDs(m.workspace)
+        if not ids or #ids==0 then hs.alert.show("No windows to move or close");return end
+        local count=#ids
+        if r.danger and count==1 then hs.alert.show("No other windows");return end
+        if not m.title then m.oldQuery,m.oldIndex=m.query,m.index end
+        m.title,m.query,m.warning="Confirm action","",r.danger
+        m.confirm=r.merge and ("Move "..count.." window"..(count>1 and "s" or "").." from workspace "..m.workspace.." to "..r.target.."?")
+            or ("Close all other windows on workspace "..m.workspace.."?")
+        m.notice=r.merge and "Existing windows stay. Tiles will reflow. Focus follows the move." or "Unsaved changes may be lost."
+        m.source={{name="Cancel",icon="back",back=true},{name=r.merge and "Merge and switch" or "Close other windows",
+            icon=r.icon,danger=r.danger,run=function()
+                if r.danger and (aero("list-workspaces --focused")~=m.workspace or
+                    aero("list-windows --focused --format '%{window-id}'")~=m.window) then
+                    hs.alert.show("Focus changed. Open the menu again.");return
+                end
+                r.run(ids)
+            end}}
+        filter()
+        return
+    end
+    dismiss()
+    hs.timer.doAfter(0,function()
+        local ok,err=pcall(r.run)
+        if not ok then hs.alert.show("Command failed");hs.printf("%s",err) end
+    end)
+end
+local function category(i)
+    menu.tab=(i-1)%#tabs+1
+    menu.query=""
+    filter()
+end
+local function mouse(canvas,kind,_,x,y)
+    local m=menu
+    if not m or m.canvas~=canvas then return end
+    for _,t in ipairs(m.hits) do
+        if x>=t.x and x<t.x+t.w and y>=t.y and y<t.y+t.h then
+            if kind=="mouseMove" and t.row and t.row~=m.index then
+                selectRow(t.row)
+            elseif kind=="mouseUp" then
+                if t.row then choose(m.rows[t.row])
+                elseif t.back then back()
+                else category(t.tab) end
+            end
+            return
         end
-        return true
-    end, {"subscribe", "mode-changed"})
-    modeWatch = task
-    if not task:start() then dismissHelp() end
-end)
+    end
+end
+menuInput=function(event,key,repeating)
+    local m=menu
+    local flags=event:getFlags()
+    if flags.cmd or flags.alt or flags.ctrl then dismiss();return false end
+    if key==keys.escape or key==keys.left then back()
+    elseif key==keys.up or key==keys.down then selectRow(m.index+(key==keys.up and -1 or 1))
+    elseif key==keys.tab then
+        local step=flags.shift and -1 or 1
+        if m.title then selectRow(m.index+step) else category(m.tab+step) end
+    elseif key==keys["return"] or key==keys.padenter or key==keys.right then
+        if not repeating and (key~=keys.right or (m.rows[m.index] or {}).children) then choose(m.rows[m.index]) end
+    elseif not m.confirm then
+        local char=event:getCharacters(true)
+        if key==keys.delete then m.query=m.query:sub(1,-2)
+        elseif char and char:match("^[ -~]$") and #m.query<48 then m.query=m.query..char
+        else return true end
+        filter()
+    end
+    return true
+end
+
+local function openMenu()
+    if aero("list-modes --current")~="main" then aero("mode main") end
+    local modes=hs.json.decode(aero("config --get mode --json") or "{}")
+    local target=aero("list-workspaces --focused --format '%{workspace} %{monitor-appkit-nsscreen-screens-id}'")
+    local ws,index=(target or ""):match("^(.-) (%d+)$")
+    if not (ws and modes and modes.main and modes.service) then hs.alert.show("AeroSpace unavailable");return end
+    local screen=hs.screen.allScreens()[tonumber(index)] or hs.screen.mainScreen()
+    local f=screen:frame()
+    local limit=math.max(1,math.min(10,math.floor((f.h-top-foot-46)/rowH)))
+    local w,h=math.min(f.w-24,668),top+limit*rowH+foot+6
+    local frame={x=math.floor(f.x+(f.w-w)/2),y=math.floor(f.y+(f.h-h)/2),w=w,h=h}
+    local m={workspace=ws,window=aero("list-windows --focused --format '%{window-id}'"),
+        frame=frame,limit=limit,tab=1,query="",canvas=hs.canvas.new(frame)}
+    menu=m
+    m.all=commands(modes)
+    m.source=m.all
+    m.canvas:level("popUpMenu"):clickActivating(false):canvasMouseEvents(true,true,false,true):mouseCallback(mouse)
+    filter()
+    m.canvas:show()
+    m.tap=hs.eventtap.new({types.leftMouseDown,types.rightMouseDown,types.scrollWheel},function(e)
+        local p=e:location()
+        if p.x<frame.x or p.y<frame.y or p.x>=frame.x+w or p.y>=frame.y+h then
+            if e:getType()~=types.scrollWheel then dismiss() end
+            return false
+        end
+        if e:getType()==types.scrollWheel then
+            local delta=e:getProperty(hs.eventtap.event.properties.scrollWheelEventDeltaAxis1)
+            if delta~=0 and #m.rows>limit then
+                local start=math.max(1,math.min(#m.rows-limit+1,m.first-(delta>0 and 1 or -1)))
+                if start~=m.first then
+                    m.index=m.index+start-m.first
+                    m.first=start
+                    draw()
+                end
+            end
+            return true
+        end
+        return false
+    end):start()
+end
+toggleMenu=function()
+    if menu then dismiss();return end
+    local ok,err=xpcall(openMenu,debug.traceback)
+    if not ok then dismiss();hs.printf("%s",err);hs.alert.show("Could not open command menu") end
+end
+end
+
+-- Use the space immediately left of the notch, or the center on other displays.
+local slotWidth, barHeight, gap = 16, 18, 8
+local displays, snapshot = {}, nil
+local current, visible, active, layoutLabel, windowCount
+local labelWidth = 54
+local layoutNames = {
+    h_tiles="H-TILE", v_tiles="V-TILE", h_accordion="H-ACC", v_accordion="V-ACC", floating="FLOAT",
+}
+local statusQuery = [[list-windows --focused --format "layout %{window-layout} %{window-is-fullscreen}"; list-workspaces --monitor all --visible --format "%{workspace} %{workspace-is-focused}"; list-windows --monitor all --format "%{workspace} occupied"]]
+
+local function resetScreens()
+    for _,d in pairs(displays) do if d.canvas then d.canvas:delete() end end
+    displays = {}
+    local ok, widths = hs.osascript.javascript([[
+        ObjC.import("AppKit")
+        const screens = $.NSScreen.screens, result = {}
+        for (let i = 0; i < screens.count; i++) {
+            const s = screens.objectAtIndex(i)
+            const id = ObjC.unwrap(s.deviceDescription.objectForKey("NSScreenNumber"))
+            result[id] = s.auxiliaryTopLeftArea.size.width
+        }
+        result
+    ]])
+    for _,s in ipairs(hs.screen.allScreens()) do
+        local width = ok and widths and widths[tostring(s:id())]
+        if width then displays[s:id()] = {screen=s, notch=width} end
+    end
+end
+
+local function updateWorkspaces(output)
+    if output == snapshot then return end
+    snapshot = output
+    local layout, full = output:match("layout ([%w_]+) (%a+)")
+    layoutLabel = full == "true" and "FULL" or layoutNames[layout]
+    -- One occupied line per window. Ignore named scratchpads and count each workspace separately.
+    local counts = {}
+    visible, current, active = {}, nil, {}
+    for line in snapshot:gmatch("[^\n]+") do
+        local key, value = line:match("^(%d+) (%a+)$")
+        local n = tonumber(key)
+        if n then
+            if not counts[n] then
+                counts[n] = 0
+                table.insert(active, n)
+            end
+            if value == "occupied" then counts[n] = counts[n]+1
+            elseif value == "true" then current = n
+            elseif value == "false" then visible[n] = true end
+        end
+    end
+    table.sort(active)
+    windowCount = counts[current] or 0
+    if windowCount == 0 then layoutLabel = nil end
+end
+
+local function chooseSlots(room)
+    -- Keep the label next to the focused number when the full list will not fit.
+    local reserve = layoutLabel and room >= labelWidth+slotWidth and labelWidth or 0
+    if room >= #active*slotWidth+reserve then return active end
+    if room >= slotWidth and current then return {current} end
+end
+
+local function menuEnd(f, mid)
+    -- Inactive displays can show another app's menus. AX frames are reported on
+    -- the active display, so measure menu width relative to the Apple menu.
+    local hit = hs.axuielement.systemElementAtPosition(f.x+55, mid)
+    local pid = hit and hit:pid()
+    if not pid then return end
+    local app = hs.axuielement.applicationElementForPID(pid)
+    if not app then return end
+    app:setTimeout(0.08)
+    local menu = app.AXMenuBar
+    if not menu then return end
+    menu:setTimeout(0.08)
+    local items = menu.AXChildren or {}
+    if #items == 0 then return end
+    items[1]:setTimeout(0.08)
+    local first = items[1].AXFrame
+    if not first then return end
+    for i=#items,1,-1 do
+        items[i]:setTimeout(0.08)
+        local b = items[i].AXFrame
+        if not b then return end
+        if b.w > 0 then
+            local inset = first.x - f.x
+            if inset < 0 or inset > 40 then inset = 12 end
+            return f.x + inset + b.x + b.w - first.x, pid
+        end
+    end
+end
+
+local function placement(d)
+    local f = d.screen:fullFrame()
+    local height = d.screen:frame().y - f.y
+    if height < barHeight + 2 then return end
+    local mid = f.y + math.floor(height/2)
+    local left, pid = menuEnd(f, mid)
+    if not left then return end
+    local notch = d.notch
+    local anchor = f.x + (notch > 0 and notch-gap or math.floor(f.w/2))
+    local room = (anchor-left-gap) * (notch > 0 and 1 or 2)
+    local slots = chooseSlots(room)
+    if not slots or #slots == 0 then return end
+    local w = #slots*slotWidth
+    if layoutLabel and w+labelWidth <= room then w = w+labelWidth end
+    local x = anchor - (notch > 0 and w or w/2)
+    -- Check just outside the canvas for status items spilling in from the right.
+    for px=x+w-8,math.max(x,x+w-32),-24 do
+        local hit = hs.axuielement.systemElementAtPosition(px, mid+barHeight/2+1)
+        if not hit or hit:pid() ~= pid then return end
+    end
+    return {x=x, y=mid-barHeight/2, w=w, h=barHeight}, slots
+end
+
+local function makeBar(frame, slots)
+    local offset = frame.w - #slots*slotWidth
+    local c = hs.canvas.new(frame)
+    c:level(hs.canvas.windowLevels.status+1):behavior({"canJoinAllSpaces","stationary","ignoresCycle"})
+    c:clickActivating(false):canvasMouseEvents(false,true,false,false)
+    c:mouseCallback(function(_, event, _, x)
+        if event ~= "mouseUp" then return end
+        if x < offset then return end
+        local n = slots[math.floor((x-offset)/slotWidth)+1]
+        if n then aero("workspace " .. n) end
+    end)
+    local function rect(x,y,w,h,r,color)
+        c:appendElements({type="rectangle", action="fill", fillColor={hex=color},
+            frame={x=x,y=y,w=w,h=h}, roundedRectRadii={xRadius=r,yRadius=r}})
+    end
+    rect(0,0,frame.w,barHeight,6,"#222936")
+    if offset > 0 then
+        local color = layoutLabel == "FLOAT" and "#FFD080" or layoutLabel == "FULL" and "#9DECD1" or "#BCCBE2"
+        local count = windowCount > 1 and tostring(windowCount) or ""
+        local width = offset - #count*5
+        c:appendElements({type="text", text=layoutLabel, textSize=10, textFont="Helvetica Neue Bold",
+            textAlignment="center", textColor={hex=color}, frame={x=0,y=3,w=width,h=15}})
+        if count ~= "" then
+            local x = math.floor(width/2) + (layoutLabel == "FULL" and 14 or 17)
+            c:appendElements({type="text", text=count, textSize=8, textFont="Helvetica Neue Medium",
+                textAlignment="left", textColor={hex="#A5B4CD"}, frame={x=x,y=0,w=offset-x,h=12}})
+        end
+        rect(offset-1,4,1,10,0,"#495365")
+    end
+    for i,n in ipairs(slots) do
+        local x = offset + (i-1)*slotWidth
+        if n == current then
+            rect(x,0,slotWidth,barHeight,5,"#2869D7")
+        elseif visible[n] then
+            rect(x+3,16,slotWidth-6,2,1,"#60DCAC")
+        end
+        c:appendElements({type="text", text=tostring(n), textSize=n >= 10 and 11 or 12, textFont="Helvetica Neue",
+            textAlignment="center", textColor={hex="#FFFFFF"}, frame={x=x-1,y=n >= 10 and 2 or 1,w=slotWidth+2,h=17}})
+    end
+
+    return c:show()
+end
+
+local function layoutBars()
+    if not snapshot then return end
+    for _,d in pairs(displays) do
+        local frame, slots = placement(d)
+        local key = frame and table.concat({snapshot,frame.x,frame.y,frame.w},":")
+        if key ~= d.key then
+            if d.canvas then d.canvas:delete() end
+            d.canvas = frame and makeBar(frame, slots)
+            d.key = key
+        end
+    end
+end
+
+local query, pending
+local function refreshWorkspaces()
+    if query then pending = true; return end
+    query = hs.task.new(aerospace, function(code, output)
+        query = nil
+        if code == 0 then updateWorkspaces(output) end
+        layoutBars()
+        if pending then pending = false; refreshWorkspaces() end
+    end, {"eval", statusQuery})
+    if query and not query:start() then query = nil end
+end
+
+-- Coalesce focus, window and binding notifications into one asynchronous query.
+local redraw = hs.timer.delayed.new(0.06, refreshWorkspaces)
+local function scheduleRefresh() redraw:start() end
+local events
+local function watchWorkspaces()
+    if not events then
+        events = hs.task.new(aerospace, function() events = nil end, function(_, data)
+            if data and #data > 0 then scheduleRefresh() end
+            return true
+        end, {"subscribe", "--no-send-initial", "focused-workspace-changed",
+            "focused-monitor-changed", "focus-changed", "window-detected", "binding-triggered"})
+        if events and not events:start() then events = nil end
+    end
+    refreshWorkspaces()
+end
+-- AeroSpace 0.22 has no window-closed event. Reconcile background closes and restarts.
+workspaceStatus = {
+    screens = hs.screen.watcher.new(function() resetScreens(); scheduleRefresh() end):start(),
+    menus = hs.timer.doEvery(1, layoutBars),
+    reconcile = hs.timer.doEvery(30, watchWorkspaces),
+}
+resetScreens()
+watchWorkspaces()

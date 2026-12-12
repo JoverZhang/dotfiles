@@ -4,6 +4,8 @@
 /.config/yadm/encrypt
 /.local/bin/launch_mira
 /.hammerspoon/local.lua
+/.config/aerospace/aerospace.toml
+/.local/state/aerospace/layouts.toml
 /.local/share/chezmoi/
 /.local/share/dotfiles-backups/
 /.config/chezmoi/

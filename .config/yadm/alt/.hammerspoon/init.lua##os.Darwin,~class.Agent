@@ -1,163 +1,414 @@
-local spaces = require("hs.spaces") -- https://github.com/asmagill/hs._asm.spaces
-local kittyBundleID = 'net.kovidgoyal.kitty' -- more accurate to avoid mismatching on browser titles
+local aerospace = "/opt/homebrew/bin/aerospace"
 
-local function getMainWindow(app)
-  local win = nil
-  while win == nil do
-    win = app:mainWindow()
-  end
-  return win
+local function aero(command)
+    local output, success = hs.execute(aerospace .. " " .. command)
+    if success then return output:match("^%s*(.-)%s*$") end
 end
 
-local function moveWindowToCurrentSpace(app, space, mainScreen, widthRatio)
-  local win = getMainWindow(app)
-  if win:isFullScreen() then
-    hs.eventtap.keyStroke('fn', 'f', 0, app)
-  end
-
-  local winFrame = win:frame()
-  local scrFrame = mainScreen:fullFrame()
-  winFrame.w = scrFrame.w * widthRatio
-  winFrame.y = scrFrame.y
-  winFrame.x = scrFrame.x
-  win:setFrame(winFrame, 0)
-  spaces.moveWindowToSpace(win, space)
-
-  if win:isFullScreen() then
-    hs.eventtap.keyStroke('fn', 'f', 0, app)
-  end
-  win:focus()
-end
-
-local function bindKittySwitcher(key, widthRatio)
-  hs.hotkey.bind({'command', 'ctrl'}, key, function ()
-    local kitty = hs.application.get(kittyBundleID)
-    if kitty ~= nil and kitty:isFrontmost() then
-      kitty:hide()
+local kitty = { bundle = "net.kovidgoyal.kitty", park = "kitty-scratchpad" }
+-- Optional per-machine scratchpads. Only data is needed from local.lua.
+local localPads, padMods = {}, {}
+local path = os.getenv("HOME") .. "/.hammerspoon/local.lua"
+local file, openError, errno = io.open(path, "r")
+if file then
+    local source = file:read("*a")
+    file:close()
+    local ok, settings = pcall(function()
+        return assert(load(source, "@" .. path, "t", {}))()
+    end)
+    if ok and type(settings) == "table" and type(settings.modifiers) == "table"
+        and type(settings.bindings) == "table" then
+        padMods = settings.modifiers
+        for key, pad in pairs(settings.bindings) do
+            local code = hs.keycodes.map[key]
+            if code then localPads[code] = pad end
+        end
     else
-      local space = spaces.activeSpaceOnScreen()
-      local mainScreen = hs.screen.mainScreen()
-      if kitty == nil and hs.application.launchOrFocusByBundleID(kittyBundleID) then
-        local appWatcher = nil
-        appWatcher = hs.application.watcher.new(function(name, event, app)
-          if event == hs.application.watcher.launched and app:bundleID() == kittyBundleID then
-            getMainWindow(app):move(hs.geometry({x=0,y=0,w=1,h=0.4}))
-            app:hide()
-            moveWindowToCurrentSpace(app, space, mainScreen, widthRatio)
-            appWatcher:stop()
-          end
-        end)
-        appWatcher:start()
-      end
-      if kitty ~= nil then
-        moveWindowToCurrentSpace(kitty, space, mainScreen, widthRatio)
-      end
+        hs.alert.show("Invalid Hammerspoon local.lua")
     end
-  end)
+elseif errno ~= 2 then
+    hs.alert.show(openError)
 end
 
--- Switch kitty
--- bindKittySwitcher('1', 0.2)
-bindKittySwitcher('2', 1)
+local function mainWindow(pad, app)
+    if not app then return end
+    if pad == kitty then return app:mainWindow() or app:allWindows()[1] end
+    -- Only move the main window, never a separate conversation or dialog.
+    for _, win in ipairs(app:allWindows()) do
+        if win:isStandard() and pad.titles[win:title()] then return win end
+    end
+end
 
-local templates = {
-  {
-    icon = "🧪",
-    group = "Debug",
-    title = "Debug Root Cause",
-    desc = "现象 / 预期 / 日志 / 已尝试",
-    body = [[
-I am debugging the following issue.
+local function parkWindow(pad, id)
+    if not aero("move-node-to-workspace --window-id " .. id .. " " .. pad.park) then
+        hs.alert.show("Cannot park " .. pad.park)
+    elseif not aero("list-windows --focused --format '%{window-id}'") then
+        -- Don't send input to an offscreen application on an empty workspace.
+        local desktop = hs.window.desktop()
+        if desktop then desktop:focus() end
+    end
+end
 
-Observed behavior:
-Expected behavior:
-Relevant code:
-Logs:
-What I have tried:
+local function toggle(pad)
+    if pad.pending then return end
+    local app = hs.application.get(pad.bundle)
+    local win = mainWindow(pad, app)
+    local focused = aero("list-windows --focused --format '%{window-id}'")
+    if win and win:id() and tostring(win:id()) == focused then
+        parkWindow(pad, focused)
+        return
+    end
 
-Please analyze the likely root cause and suggest the next verification steps.
-]]
-  },
-  {
-    icon = "🔍",
-    group = "Code",
-    title = "Code Review",
-    desc = "正确性 / 边界 / 可读性 / 性能",
-    body = [[
-Please review the following code.
+    -- An empty AeroSpace workspace may have its macOS key window on another screen.
+    local target = aero("list-workspaces --focused --format '%{workspace} %{monitor-appkit-nsscreen-screens-id}'")
+    local workspace, screenIndex = (target or ""):match("^([%w_-]+) (%d+)$")
+    local screen = hs.screen.allScreens()[tonumber(screenIndex)]
+    if not screen then
+        hs.alert.show("Cannot get AeroSpace workspace or screen")
+        return
+    end
 
-Focus on:
-1. Correctness
-2. Edge cases
-3. Readability
-4. Performance
-5. Potential bugs
+    local firstLaunch = not app
+    local reopening = not win and pad ~= kitty
+    if firstLaunch and pad == kitty then
+        hs.application.launchOrFocusByBundleID(pad.bundle)
+    elseif not win then
+        -- Reopen a closed main window even when the app is already running.
+        hs.execute("/usr/bin/open -g -b " .. pad.bundle)
+    end
 
-Code:
-]]
-  },
-  {
-    icon = "📖",
-    group = "Explain",
-    title = "Explain Code",
-    desc = "逐步解释控制流和关键数据结构",
-    body = [[
-Please explain the following code step by step.
+    local fullscreenRequested = false
+    local verifyFocus = false
+    local function summon()
+        local current = hs.application.get(pad.bundle)
+        local window = mainWindow(pad, current)
+        if not window or not window:id() then return false end
+        if window:isMinimized() then
+            window:unminimize()
+            return false
+        end
+        if window:isFullScreen() then
+            if not fullscreenRequested then
+                window:setFullScreen(false)
+                fullscreenRequested = true
+            end
+            return false
+        end
 
-I want to understand:
-1. What it does
-2. The control flow
-3. Important data structures
-4. Possible pitfalls
+        local id = tostring(window:id())
+        -- After a native close, macOS can hand focus back to the previous app.
+        -- Check the actual focus on the next poll, with at most one correction.
+        if verifyFocus then
+            if aero("list-windows --focused --format '%{window-id}'") ~= id then
+                window:focus()
+            end
+            return true
+        end
+        local height = window:frame().h
+        if not aero("eval 'move-node-to-workspace --window-id " .. id ..
+            " -- " .. workspace .. " && layout --window-id " .. id .. " floating'") then
+            return false
+        end
+        if current:isHidden() then current:unhide() end
+        if pad == kitty then
+            local frame = screen:fullFrame()
+            frame.y = screen:frame().y
+            frame.h = firstLaunch and frame.h * 0.4 or height
+            window:setFrame(frame, 0)
+            if window:frame().w ~= frame.w then window:setSize(frame.size) end
+        end
+        if reopening then
+            verifyFocus = aero("focus --window-id " .. id) ~= nil
+            return false
+        end
+        window:focus()
+        return true
+    end
 
-Code:
-]]
-  }
+    if summon() then return end
+    local deadline = hs.timer.secondsSinceEpoch() + 10
+    pad.pending = hs.timer.doEvery(0.1, function()
+        local success = summon()
+        if success or hs.timer.secondsSinceEpoch() >= deadline then
+            pad.pending:stop()
+            pad.pending = nil
+            if not success then hs.alert.show("Cannot find " .. pad.park .. " main window") end
+        end
+    end)
+end
+
+local hotkeyNames = {}
+local function bindNamed(mods, key, name, action)
+    local binding = hs.hotkey.bind(mods, key, action)
+    if binding then hotkeyNames[binding.idx] = name end
+end
+bindNamed({"cmd", "ctrl"}, "2", "Toggle Kitty", function() toggle(kitty) end)
+bindNamed({"ctrl", "alt", "cmd"}, "R", "Reload Hammerspoon", hs.reload)
+
+-- macOS already swaps Caps Lock and Control on this MacBook.
+-- hidutil runs after that swap: logical Caps Lock (0x39) -> F18 (0x6d).
+local hid = [[/usr/bin/hidutil property --matching '{"PrimaryUsagePage":1,"PrimaryUsage":6,"Product":"Apple Internal Keyboard / Trackpad"}']]
+-- Do not replace a different mapping installed by another tool.
+local function mappingState()
+    local out, ok = hs.execute(hid .. " --get UserKeyMapping")
+    if not ok or not out:find("UserKeyMapping") then return nil end
+    local _, count = out:gsub("HIDKeyboardModifierMappingSrc", "")
+    if count == 0 then return "empty" end
+    if count == 1 and out:find(tostring(0x700000039)) and out:find(tostring(0x70000006d)) then
+        return "hyper"
+    end
+end
+
+local function enableHyperKey()
+    local state = mappingState()
+    if state == "empty" then
+        hs.execute(hid .. [[ --set '{"UserKeyMapping":[{"HIDKeyboardModifierMappingSrc":0x700000039,"HIDKeyboardModifierMappingDst":0x70000006d}]}']])
+        state = mappingState()
+    end
+    return state == "hyper"
+end
+
+local keys = hs.keycodes.map
+local arrows = { [keys.h]=keys.left, [keys.j]=keys.down, [keys.k]=keys.up, [keys.l]=keys.right }
+local hyperFlags = {cmd=true, ctrl=true, alt=true, shift=true}
+local held, used = false, false
+local activeKeys, pressedPadKeys = {}, {}
+local types = hs.eventtap.event.types
+local repeatProperty = hs.eventtap.event.properties.keyboardEventAutorepeat
+
+shortcutTap = hs.eventtap.new({types.keyDown, types.keyUp, types.flagsChanged}, function(event)
+    local key, kind = event:getKeyCode(), event:getType()
+    if kind == types.flagsChanged then
+        if held then used = true end
+        return false
+    end
+
+    local down = kind == types.keyDown
+    local repeating = down and event:getProperty(repeatProperty) ~= 0
+    if key == keys.f18 then
+        if down then
+            if not repeating then held, used = true, false end
+        else
+            local toggleCaps = held and not used
+            held, used = false, false
+            if toggleCaps then hs.hid.capslock.toggle() end
+        end
+        return true
+    end
+
+    -- Remember the translation through repeats and key-up, even if F18 is released first.
+    if down and not repeating then
+        activeKeys[key] = nil
+        if held then
+            used = true
+            activeKeys[key] = arrows[key] or true
+        end
+    end
+    local translated = activeKeys[key]
+    if translated then
+        if not down then activeKeys[key] = nil end
+        if translated == true then
+            event:setFlags(hyperFlags)
+        else
+            event:setKeyCode(translated)
+            event:setFlags({})
+        end
+        return false
+    end
+
+    -- Intercept only explicitly configured local shortcuts.
+    local pad = localPads[key]
+    if pad then
+        if not down and pressedPadKeys[key] then
+            pressedPadKeys[key] = nil
+            return true
+        end
+        local flags = event:getFlags()
+        if down and flags:containExactly(padMods) then
+            pressedPadKeys[key] = true
+            if not repeating then hs.timer.doAfter(0, function() toggle(pad) end) end
+            return true
+        end
+    end
+    return false
+end):start()
+
+if shortcutTap:isEnabled() and enableHyperKey() then
+    hs.shutdownCallback = function()
+        if mappingState() == "hyper" then
+            hs.execute(hid .. [[ --set '{"UserKeyMapping":[]}']])
+        end
+    end
+else
+    hs.alert.show("Cannot enable the MacBook Hyper key")
+end
+
+-- AeroSpace shortcut reference. Show commands from the active configuration.
+local keyNames = {
+    alt="⌥", shift="⇧", ctrl="⌃", cmd="⌘", semicolon=";", slash="/", comma=",",
+    minus="−", equal="=", tab="Tab", backspace="⌫ Backspace", esc="Esc", space="Space",
+    left="←", down="↓", up="↑", right="→", period=".", backslash="\\", enter="Return",
 }
-
-local function pasteText(text)
-  hs.pasteboard.setContents(text)
-
-  hs.timer.doAfter(0.06, function()
-    hs.eventtap.keyStroke({"cmd"}, "v")
-  end)
+local function keyText(key)
+    if key == "shift-slash" then return "?  (⇧ /)" end
+    local parts = {}
+    for k in key:gmatch("[^-]+") do parts[#parts+1] = keyNames[k] or k:upper() end
+    return table.concat(parts, " ")
 end
 
-local function buildChoices()
-  local choices = {}
+local directions = {left=1, down=2, up=3, right=4}
 
-  for _, item in ipairs(templates) do
-    table.insert(choices, {
-      text = string.format("%s  %s", item.icon, item.title),
-      subText = string.format("%s  ·  %s", item.group, item.desc),
-      body = item.body
-    })
-  end
-
-  return choices
+-- Group only bindings with the same modifiers and action. Order keys by target.
+local function aeroRows(bindings, cursor)
+    local rows, groups, shortcuts = {}, {}, {}
+    for key, raw in pairs(bindings) do
+        local cmd = raw:gsub("; mode main$", "")
+        local op, arg = cmd:match("^(%S+) (%S+)$")
+        local prefix, base = key:match("^(.-)([^-]+)$")
+        local dir = (op=="focus" or op=="move" or op=="join-with") and directions[arg]
+        local number = (op=="workspace" or op=="move-node-to-workspace") and arg==base and arg:match("^%d$")
+        if dir or number then
+            local id = prefix .. op
+            groups[id] = groups[id] or {prefix=prefix, op=op, items={}}
+            table.insert(groups[id].items, {order=dir or tonumber(number), key=keyText(base), arrow=keyNames[arg]})
+        else
+            local label = cmd
+            if cmd:find("hammerspoon://aero-help", 1, true) then
+                label, shortcuts.help = "Show shortcuts", keyText(key)
+            elseif cmd=="mode service" then
+                shortcuts.enter = keyText(key)
+            end
+            table.insert(rows, {keyText(key), label, cmd=="close-all-windows-but-current", cmd})
+        end
+    end
+    for _, g in pairs(groups) do
+        local items, names, signs = g.items, {}, {}
+        table.sort(items, function(a,b) return a.order < b.order end)
+        for i, item in ipairs(items) do names[i], signs[i] = item.key, item.arrow end
+        local key = table.concat(names, " ")
+        if #signs==0 and #items>2 and items[#items].order-items[1].order==#items-1 then
+            key = names[1] .. "–" .. names[#items]
+        end
+        local action = cursor and "Move cursor" or g.op
+        table.insert(rows, {keyText(g.prefix) .. " " .. key, action .. "  " .. table.concat(signs," "), false, g.op})
+    end
+    table.sort(rows, function(a,b)
+        if (a[3] or false) ~= (b[3] or false) then return b[3] end
+        if a[4] == b[4] then return a[1] < b[1] end
+        return a[4] < b[4]
+    end)
+    return rows, shortcuts
 end
 
-local promptChooser = hs.chooser.new(function(choice)
-  if not choice then
-    return
-  end
+local function hammerRows()
+    local rows = {}
+    for _, hk in ipairs(hs.hotkey.getHotkeys()) do
+        table.insert(rows, {hk.idx, hotkeyNames[hk.idx] or (hk.msg~=hk.idx and hk.msg or "Custom shortcut")})
+    end
+    local arrowBindings = {}
+    for code, target in pairs(arrows) do arrowBindings[keys[code]] = "move " .. keys[target] end
+    for _, row in ipairs(aeroRows(arrowBindings, true)) do
+        table.insert(rows, {"Hyper" .. row[1], row[2]})
+    end
+    return rows
+end
 
-  pasteText(choice.body)
+local page = 1
+local function makeShortcutPanel()
+    local modes = hs.json.decode(aero("config --get mode --json") or "{}")
+    if not (modes and modes.service and modes.main) then
+        hs.alert.show("Could not read AeroSpace shortcuts")
+        return
+    end
+    local service, s = aeroRows(modes.service.binding)
+    local main, m = aeroRows(modes.main.binding)
+    local left = {{"SERVICE    ·    Active now"}}
+    for _, row in ipairs(service) do table.insert(left, row) end
+    table.insert(left, {"HAMMERSPOON    ·    Global"})
+    for _, row in ipairs(hammerRows()) do table.insert(left, row) end
+    table.insert(main, 1, {"MAIN    ·    After leaving Service mode"})
+    local index = tonumber(aero("list-workspaces --focused --format '%{monitor-appkit-nsscreen-screens-id}'"))
+    local screen = hs.screen.allScreens()[index] or hs.screen.mainScreen()
+    local f = screen:frame()
+    local count = math.max(#left, #main)
+    local limit = math.max(1, math.floor((f.h-146)/36))
+    local pages = math.ceil(count/limit)
+    page = (page-1)%pages + 1
+    local w, h = math.min(f.w-32, 1024), 116+math.min(limit,count)*36
+    local c = hs.canvas.new({x=f.x+(f.w-w)/2, y=f.y+(f.h-h)/2, w=w, h=h})
+    local white, blue, muted, red = "#EFF3FD", "#95C4FF", "#B0BDD4", "#FF9C9F"
+    local function box(x,y,width,height,color,r)
+        c:appendElements({type="rectangle", action="fill", fillColor={hex=color},
+            frame={x=x,y=y,w=width,h=height}, roundedRectRadii={xRadius=r,yRadius=r}})
+    end
+    local function text(x,y,width,value,size,color,align)
+        c:appendElements({type="text", text=value, textSize=size, textColor={hex=color},
+            textAlignment=align or "left", frame={x=x,y=y,w=width,h=size+10}})
+    end
+    local width = (w-72)/2
+    local function column(x, rows)
+        for i=1,limit do
+            local row = rows[(page-1)*limit+i]
+            if not row then break end
+            local y = 64+(i-1)*36
+            if not row[2] then
+                text(x,y+4,width,row[1],15,blue)
+            else
+                box(x,y,148,29,row[3] and "#492D3B" or "#273751",6)
+                text(x,y+3,148,row[1],utf8.len(row[1])>14 and 13 or 16,row[3] and red or blue,"center")
+                text(x+160,y+3,width-160,row[2],utf8.len(row[2])>33 and 13 or 16,row[3] and red or white)
+            end
+        end
+    end
+    box(0,0,w,h,"#151D2E",18)
+    text(25,17,360,"AeroSpace   /   Shortcuts",23,white)
+    local hint = (m.enter or "Service") .. "    →    " .. (s.help or "")
+    if pages>1 then hint = page .. " / " .. pages .. "    ·    Press help again for next page      " .. hint end
+    text(350,23,w-375,hint,15,blue,"right")
+    box(16,58,width+20,math.min(limit,#left)*36+6,"#1C293F",12)
+    column(26,left)
+    column(w/2+12,main)
+    text(26,h-36,w-52,"⌥ Option       ⇧ Shift       ⌘ Command       ⌃ Control (Caps Lock key)       Hyper (left Control key)",14,muted)
+    return c
+end
+
+-- Subscribe only while the panel is open. The first event gives the current mode.
+local panel, modeWatch
+local function dismissHelp()
+    if panel then panel:delete(); panel = nil end
+    local task = modeWatch
+    modeWatch = nil
+    if task and task:isRunning() then task:terminate() end
+end
+
+local function showHelp()
+    if panel then panel:delete(); panel = nil end
+    panel = makeShortcutPanel()
+    if panel then panel:show() else dismissHelp() end
+end
+
+hs.urlevent.bind("aero-help", function()
+    if modeWatch then
+        page = page + 1
+        showHelp()
+        return
+    end
+    page = 1
+    local buffer, task = ""
+    task = hs.task.new(aerospace, function()
+        if task == modeWatch then dismissHelp() end
+    end, function(_, chunk)
+        if task ~= modeWatch then return false end
+        buffer = buffer .. (chunk or "")
+        while buffer:find("\n") do
+            local line
+            line, buffer = buffer:match("^([^\n]*)\n(.*)$")
+            local event = hs.json.decode(line)
+            if not event or event.mode ~= "service" then dismissHelp(); return false end
+            if not panel then showHelp() end
+        end
+        return true
+    end, {"subscribe", "mode-changed"})
+    modeWatch = task
+    if not task:start() then dismissHelp() end
 end)
-
-promptChooser
-  :choices(buildChoices())
-  :placeholderText("Search prompt templates...")
-  :searchSubText(true)
-  :rows(8)
-  :width(35)
-  :bgDark(true)
-  :fgColor({ white = 0.95, alpha = 1 })
-  :subTextColor({ white = 0.65, alpha = 1 })
-
-local function showPromptChooser()
-  promptChooser:show()
-end
-
-hs.hotkey.bind({"ctrl", "cmd"}, "v", showPromptChooser)
-hs.hotkey.bind({"ctrl", "alt", "cmd"}, "R", hs.reload)

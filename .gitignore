@@ -1,6 +1,9 @@
 /.local/share/yadm/*
 !/.local/share/yadm/archive
 /.local/bin/launch_mira
+/.hammerspoon/local.lua
+/.hammerspoon/local.lua.bak*
+/.hammerspoon/init.lua.bak*
 /.local/share/chezmoi/
 /.local/share/dotfiles-backups/
 /.config/chezmoi/

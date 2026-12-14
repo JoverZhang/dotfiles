@@ -175,6 +175,11 @@ local held, used = false, false
 local activeKeys, pressedPadKeys = {}, {}
 local menu, toggleMenu, menuInput
 local menuKeys = {}
+local stepWorkspace
+local workspaceKeys = {
+    [keys.h] = {step=-1, name="Previous active workspace"},
+    [keys.l] = {step=1, name="Next active workspace"},
+}
 local function hyperDown(event)
     return held or event:getFlags():containExactly({"cmd","ctrl","alt","shift"})
 end
@@ -244,6 +249,20 @@ shortcutTap = hs.eventtap.new({types.keyDown, types.keyUp, types.flagsChanged}, 
         return false
     end
 
+    -- Handle these before macOS switches native desktops.
+    local workspace = workspaceKeys[key]
+    if workspace then
+        if not down or repeating then
+            local consumed = workspace.pressed
+            if not down then workspace.pressed = nil end
+            if consumed then return true end
+        elseif event:getFlags():containExactly({"ctrl","cmd"}) then
+            workspace.pressed = true
+            hs.timer.doAfter(0, function() stepWorkspace(workspace.step) end)
+            return true
+        end
+    end
+
     -- Intercept only explicitly configured local shortcuts.
     local pad = localPads[key]
     if pad then
@@ -269,6 +288,66 @@ if shortcutTap:isEnabled() and enableHyperKey() then
     end
 else
     hs.alert.show("Cannot enable the MacBook Hyper key")
+end
+
+-- Keyboard and trackpad share occupied numeric workspaces on the focused display.
+-- Set macOS "Swipe between full-screen applications" to four fingers.
+do
+    stepWorkspace = function(step)
+        local rows = aero([[eval 'list-workspaces --focused --format "current %{workspace}"; list-workspaces --monitor focused --empty no --format "%{workspace}"']])
+        local from = tonumber((rows or ""):match("^current (%d+)%s") or "")
+        if not from then return end
+        local target
+        for line in rows:gmatch("[^\n]+") do
+            local n = tonumber(line:match("^(%d+)$") or "")
+            if n and (n-from)*step > 0 and (not target or (n-target)*step < 0) then
+                target = n
+            end
+        end
+        if target then aero("workspace "..target) end
+    end
+
+    local origins, locked
+    workspaceSwipe = hs.eventtap.new({types.gesture}, function(event)
+        local touches = event:getTouches()
+        if not touches then return false end
+        local count, dx, dy = 0, 0, 0
+        local starts = {}
+        for _,t in ipairs(touches) do
+            if t.type == "indirect" and t.touching and not t.resting then
+                count = count + 1
+                local p = t.normalizedPosition
+                starts[t.identity] = p
+                local first = origins and origins[t.identity]
+                if first then
+                    dx = dx + p.x - first.x
+                    dy = dy + p.y - first.y
+                else
+                    origins = nil
+                end
+            end
+        end
+        dx, dy = dx / 3, dy / 3
+        -- Latch until lift, including the three-finger tail of a four-finger swipe.
+        if count == 0 then
+            origins, locked = nil, false
+        elseif count > 3 or menu then
+            locked = true
+        elseif count ~= 3 then
+            origins = nil
+        elseif not locked then
+            if not origins then
+                origins = starts
+            elseif math.abs(dy) >= 0.08 and math.abs(dy) >= math.abs(dx) then
+                locked = true
+            elseif math.abs(dx) >= 0.08 and math.abs(dx) > 1.6 * math.abs(dy) then
+                locked = true
+                local step = dx < 0 and 1 or -1
+                hs.timer.doAfter(0, function() stepWorkspace(step) end)
+            end
+        end
+        return false
+    end):start()
 end
 
 -- Only explicit layout commands update local preferences.
@@ -553,6 +632,10 @@ local function commands(modes)
             table.sort(r.children,sort)
         end
         add(r,{script.name,script.icon or "command",i==1 and 6 or 19+i})
+    end
+    for code,action in pairs(workspaceKeys) do
+        add({key=keyText("ctrl-cmd-"..keys[code]),cat=3,
+            run=function() stepWorkspace(action.step) end},{action.name,"grid",action.step == -1 and 4.1 or 4.2})
     end
     for key,action in pairs(namedActions) do
         add({key=key,cat=5,run=action.run},{action.name,action.name:find("Kitty") and "terminal" or "reload",25})
@@ -860,13 +943,13 @@ end
 
 -- Use the space immediately left of the notch, or the center on other displays.
 local slotWidth, barHeight, gap = 16, 18, 8
-local displays, snapshot = {}, nil
+local displays, counts, windows, lastLabel = {}, {}, {}, {}
 local current, visible, active, layoutLabel, windowCount
 local labelWidth = 54
 local layoutNames = {
     h_tiles="H-TILE", v_tiles="V-TILE", h_accordion="H-ACC", v_accordion="V-ACC", floating="FLOAT",
 }
-local statusQuery = [[list-windows --focused --format "layout %{window-layout} %{window-is-fullscreen}"; list-workspaces --monitor all --visible --format "%{workspace} %{workspace-is-focused}"; list-windows --monitor all --format "%{workspace} occupied"]]
+local statusQuery = [[list-windows --focused --format "layout %{window-layout} %{window-is-fullscreen}"; list-workspaces --monitor all --visible --format "%{workspace} %{workspace-is-focused}"; list-windows --monitor all --format "%{workspace} %{window-id} %{window-layout} %{window-is-fullscreen}"]]
 
 local function resetScreens()
     for _,d in pairs(displays) do if d.canvas then d.canvas:delete() end end
@@ -887,30 +970,45 @@ local function resetScreens()
     end
 end
 
-local function updateWorkspaces(output)
-    if output == snapshot then return end
-    snapshot = output
-    local layout, full = output:match("layout ([%w_]+) (%a+)")
-    layoutLabel = full == "true" and "FULL" or layoutNames[layout]
-    -- One occupied line per window. Ignore named scratchpads and count each workspace separately.
-    local counts = {}
-    visible, current, active = {}, nil, {}
-    for line in snapshot:gmatch("[^\n]+") do
-        local key, value = line:match("^(%d+) (%a+)$")
-        local n = tonumber(key)
-        if n then
-            if not counts[n] then
-                counts[n] = 0
-                table.insert(active, n)
-            end
-            if value == "occupied" then counts[n] = counts[n]+1
-            elseif value == "true" then current = n
-            elseif value == "false" then visible[n] = true end
-        end
+local function labelFor(layout, full)
+    return full == "true" and "FULL" or layoutNames[layout]
+end
+
+local function selectWorkspace(n, label)
+    current, active = n, {}
+    windowCount = counts[n] or 0
+    layoutLabel = windowCount > 0 and label or nil
+    for key in pairs(counts) do
+        if counts[key] > 0 or visible[key] or key == current then active[#active+1] = key end
     end
     table.sort(active)
-    windowCount = counts[current] or 0
-    if windowCount == 0 then layoutLabel = nil end
+end
+
+local function updateWorkspaces(output)
+    local layout, full = output:match("layout ([%w_]+) (%a+)")
+    local focused
+    visible, counts, windows = {}, {}, {}
+    for line in output:gmatch("[^\n]+") do
+        local key, value, kind, fullscreen = line:match("^(%d+) (%w+)%s*([%w_]*)%s*(%a*)$")
+        local n = tonumber(key)
+        if n then
+            counts[n] = counts[n] or 0
+            if value == "true" then focused = n
+            elseif value == "false" then visible[n] = true
+            elseif tonumber(value) then
+                counts[n] = counts[n]+1
+                local label = labelFor(kind, fullscreen)
+                windows[tonumber(value)] = {workspace=n, label=label}
+                if not lastLabel[n] then lastLabel[n] = label end
+            end
+        end
+    end
+    for n in pairs(lastLabel) do
+        if not counts[n] or counts[n] == 0 then lastLabel[n] = nil end
+    end
+    local label = labelFor(layout, full)
+    if focused then lastLabel[focused] = label end
+    selectWorkspace(focused, label)
 end
 
 local function chooseSlots(room)
@@ -949,7 +1047,7 @@ local function menuEnd(f, mid)
     end
 end
 
-local function placement(d)
+local function measureBar(d)
     local f = d.screen:fullFrame()
     local height = d.screen:frame().y - f.y
     if height < barHeight + 2 then return end
@@ -959,24 +1057,39 @@ local function placement(d)
     local notch = d.notch
     local anchor = f.x + (notch > 0 and notch-gap or math.floor(f.w/2))
     local room = (anchor-left-gap) * (notch > 0 and 1 or 2)
+    return {anchor=anchor, mid=mid, room=room, pid=pid}
+end
+
+local function placement(d, fast)
+    if fast ~= true then d.bounds = measureBar(d) end
+    if not d.bounds then return end
+    local room, anchor, mid = d.bounds.room, d.bounds.anchor, d.bounds.mid
     local slots = chooseSlots(room)
     if not slots or #slots == 0 then return end
     local w = #slots*slotWidth
     if layoutLabel and w+labelWidth <= room then w = w+labelWidth end
-    local x = anchor - (notch > 0 and w or w/2)
+    local x = anchor - (d.notch > 0 and w or w/2)
+    local frame = {x=x, y=mid-barHeight/2, w=w, h=barHeight}
+    if fast == true then return frame, slots end
     -- Check just outside the canvas for status items spilling in from the right.
     for px=x+w-8,math.max(x,x+w-32),-24 do
         local hit = hs.axuielement.systemElementAtPosition(px, mid+barHeight/2+1)
-        if not hit or hit:pid() ~= pid then return end
+        if not hit or hit:pid() ~= d.bounds.pid then d.bounds = nil; return end
     end
-    return {x=x, y=mid-barHeight/2, w=w, h=barHeight}, slots
+    return frame, slots
 end
 
-local function makeBar(frame, slots)
+local function drawBar(d, frame, slots)
     local offset = frame.w - #slots*slotWidth
-    local c = hs.canvas.new(frame)
-    c:level(hs.canvas.windowLevels.status+1):behavior({"canJoinAllSpaces","stationary","ignoresCycle"})
-    c:clickActivating(false):canvasMouseEvents(false,true,false,false)
+    local c = d.canvas
+    if not c then
+        c = hs.canvas.new(frame)
+        c:level(hs.canvas.windowLevels.status+1):behavior({"canJoinAllSpaces","stationary","ignoresCycle"})
+        c:clickActivating(false):canvasMouseEvents(false,true,false,false)
+    elseif d.frame.x ~= frame.x or d.frame.y ~= frame.y or d.frame.w ~= frame.w then
+        c:frame(frame)
+    end
+    local elements = {}
     c:mouseCallback(function(_, event, _, x)
         if event ~= "mouseUp" then return end
         if x < offset then return end
@@ -984,20 +1097,20 @@ local function makeBar(frame, slots)
         if n then aero("workspace " .. n) end
     end)
     local function rect(x,y,w,h,r,color)
-        c:appendElements({type="rectangle", action="fill", fillColor={hex=color},
-            frame={x=x,y=y,w=w,h=h}, roundedRectRadii={xRadius=r,yRadius=r}})
+        elements[#elements+1] = {type="rectangle", action="fill", fillColor={hex=color},
+            frame={x=x,y=y,w=w,h=h}, roundedRectRadii={xRadius=r,yRadius=r}}
     end
     rect(0,0,frame.w,barHeight,6,"#222936")
     if offset > 0 then
         local color = layoutLabel == "FLOAT" and "#FFD080" or layoutLabel == "FULL" and "#9DECD1" or "#BCCBE2"
         local count = windowCount > 1 and tostring(windowCount) or ""
         local width = offset - #count*5
-        c:appendElements({type="text", text=layoutLabel, textSize=10, textFont="Helvetica Neue Bold",
-            textAlignment="center", textColor={hex=color}, frame={x=0,y=3,w=width,h=15}})
+        elements[#elements+1] = {type="text", text=layoutLabel, textSize=10, textFont="Helvetica Neue Bold",
+            textAlignment="center", textColor={hex=color}, frame={x=0,y=3,w=width,h=15}}
         if count ~= "" then
             local x = math.floor(width/2) + (layoutLabel == "FULL" and 14 or 17)
-            c:appendElements({type="text", text=count, textSize=8, textFont="Helvetica Neue Medium",
-                textAlignment="left", textColor={hex="#A5B4CD"}, frame={x=x,y=0,w=offset-x,h=12}})
+            elements[#elements+1] = {type="text", text=count, textSize=8, textFont="Helvetica Neue Medium",
+                textAlignment="left", textColor={hex="#A5B4CD"}, frame={x=x,y=0,w=offset-x,h=12}}
         end
         rect(offset-1,4,1,10,0,"#495365")
     end
@@ -1008,24 +1121,63 @@ local function makeBar(frame, slots)
         elseif visible[n] then
             rect(x+3,16,slotWidth-6,2,1,"#60DCAC")
         end
-        c:appendElements({type="text", text=tostring(n), textSize=n >= 10 and 11 or 12, textFont="Helvetica Neue",
-            textAlignment="center", textColor={hex="#FFFFFF"}, frame={x=x-1,y=n >= 10 and 2 or 1,w=slotWidth+2,h=17}})
+        elements[#elements+1] = {type="text", text=tostring(n), textSize=n >= 10 and 11 or 12, textFont="Helvetica Neue",
+            textAlignment="center", textColor={hex="#FFFFFF"}, frame={x=x-1,y=n >= 10 and 2 or 1,w=slotWidth+2,h=17}}
     end
 
-    return c:show()
+    c:replaceElements(elements)
+    if not d.canvas then d.canvas = c:show() end
+    d.frame = frame
 end
 
-local function layoutBars()
-    if not snapshot then return end
+local function layoutBars(fast)
+    if not active then return end
     for _,d in pairs(displays) do
-        local frame, slots = placement(d)
-        local key = frame and table.concat({snapshot,frame.x,frame.y,frame.w},":")
-        if key ~= d.key then
-            if d.canvas then d.canvas:delete() end
-            d.canvas = frame and makeBar(frame, slots)
-            d.key = key
+        local frame, slots = placement(d, fast)
+        if frame then
+            local parts = {frame.x, frame.y, frame.w, layoutLabel or "", windowCount}
+            for _,n in ipairs(slots) do
+                parts[#parts+1] = n..(n == current and "*" or visible[n] and "+" or "")
+            end
+            local key = table.concat(parts, ":")
+            if key ~= d.key then
+                drawBar(d, frame, slots)
+                d.key = key
+            end
+        elseif d.canvas then
+            d.canvas:delete()
+            d.canvas, d.key = nil, nil
         end
     end
+end
+
+-- Measure menus after a burst of focus changes, separately from the fast paint.
+-- The idle check catches menu edits and status items without a focus event.
+local retryMenus = hs.timer.delayed.new(1, function() layoutBars() end)
+local function measureMenus()
+    retryMenus:stop()
+    layoutBars()
+    for _,d in pairs(displays) do
+        if not d.bounds then retryMenus:start(); break end
+    end
+end
+local menuChange = hs.timer.delayed.new(0.12, measureMenus)
+local function scheduleMenus()
+    retryMenus:stop()
+    menuChange:start()
+end
+
+-- Paint confirmed changes before a CLI round trip or accessibility measurement.
+local revision = 0
+local function previewWorkspace(n, id)
+    if not active or not n then return end
+    if visible[n] and current then visible[current] = true end
+    visible[n] = nil
+    counts[n] = counts[n] or 0
+    local win = windows[id]
+    if win and win.workspace == n then lastLabel[n] = win.label end
+    selectWorkspace(n, lastLabel[n])
+    layoutBars(true)
 end
 
 -- Resolve keys against the live config, including edits to a binding or its mode.
@@ -1042,7 +1194,7 @@ end
 local query, pending
 local function refreshWorkspaces()
     if query then pending = true; return end
-    local batch = pressed
+    local batch, started = pressed, revision
     pressed = {}
     local cmd = #batch > 0 and statusQuery.."; config --get mode --json" or statusQuery
     query = hs.task.new(aerospace, function(code, output)
@@ -1055,15 +1207,18 @@ local function refreshWorkspaces()
                     checkBindings(batch, hs.json.decode(json))
                 end
             end
-            updateWorkspaces(output)
+            if started == revision then
+                local initial = not active
+                updateWorkspaces(output)
+                if initial then measureMenus() else layoutBars(true) end
+            end
         end
-        layoutBars()
         if pending then pending = false; refreshWorkspaces() end
     end, {"eval", cmd})
     if query and not query:start() then query = nil end
 end
 
--- Coalesce focus, window and binding notifications into one asynchronous query.
+-- Only non-switch events wait for the coalescing timer.
 local redraw = hs.timer.delayed.new(0.06, refreshWorkspaces)
 local function scheduleRefresh() redraw:start() end
 local events
@@ -1071,17 +1226,32 @@ local function watchWorkspaces()
     if not events then
         local buffer,focused = ""
         events = hs.task.new(aerospace, function() events = nil end, function(_, data)
+            local switched, target
             buffer = buffer .. (data or "")
             for line in buffer:gmatch("([^\n]+)\n") do
                 local event = hs.json.decode(line) or {}
-                if event._event == "focus-changed" then
+                if event._event == "focused-workspace-changed" or event._event == "focused-monitor-changed" then
+                    switched, target = true, tonumber(event.workspace)
+                elseif event._event == "focus-changed" then
                     focused = tonumber(event.windowId)
+                    target = tonumber(event.workspace) or target
                 elseif event._event == "binding-triggered" and focused then
                     pressed[#pressed+1] = {mode=event.mode,binding=event.binding,id=focused}
                 end
             end
             buffer = buffer:match("[^\n]*$") or ""
-            scheduleRefresh()
+            if switched or target then scheduleMenus() end
+            if switched or (target and target ~= current) then
+                revision = revision + 1
+                previewWorkspace(target, focused)
+                redraw:stop()
+                refreshWorkspaces()
+            else
+                if target and windows[focused] and windows[focused].label ~= layoutLabel then
+                    previewWorkspace(target, focused)
+                end
+                scheduleRefresh()
+            end
             return true
         end, {"subscribe", "focused-workspace-changed",
             "focused-monitor-changed", "focus-changed", "window-detected", "binding-triggered"})
@@ -1091,8 +1261,12 @@ local function watchWorkspaces()
 end
 -- AeroSpace 0.22 has no window-closed event. Reconcile background closes and restarts.
 workspaceStatus = {
-    screens = hs.screen.watcher.new(function() resetScreens(); scheduleRefresh() end):start(),
-    menus = hs.timer.doEvery(1, layoutBars),
+    screens = hs.screen.watcher.new(function() resetScreens(); scheduleRefresh(); scheduleMenus() end):start(),
+    -- Also handle apps without an AeroSpace window. Never move or focus windows here.
+    apps = hs.application.watcher.new(function(_, event)
+        if event == hs.application.watcher.activated then scheduleMenus() end
+    end):start(),
+    menus = hs.timer.doEvery(15, measureMenus),
     reconcile = hs.timer.doEvery(30, watchWorkspaces),
 }
 resetScreens()
